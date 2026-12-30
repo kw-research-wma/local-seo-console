@@ -1,0 +1,15 @@
+#!/bin/sh
+set -eu
+
+remote="$(git config --get remote.origin.url || true)"
+if [ -z "$remote" ]; then
+  echo "post-commit: remote origin non configurato; skip push automatico." >&2
+  exit 0
+fi
+branch="$(git symbolic-ref --quiet --short HEAD || true)"
+if [ -z "$branch" ]; then
+  echo "post-commit: HEAD detached; skip push automatico." >&2
+  exit 0
+fi
+printf 'post-commit: push automatico di %s verso origin...\n' "$branch"
+git push origin "$branch"
