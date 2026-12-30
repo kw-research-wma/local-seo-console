@@ -17,6 +17,15 @@ jobs:
         run: python -m pip install -r requirements.txt
       - name: Compile
         run: python -m py_compile app.py
+      - name: Validate vercel.json
+        run: |
+          python - <<'PY'
+          import json
+          cfg = json.load(open("vercel.json"))
+          assert not ("builds" in cfg and "functions" in cfg), "builds and functions cannot be combined"
+          assert cfg.get("functions", {}).get("app.py", {}).get("maxDuration") == 60
+          print("vercel.json OK")
+          PY
       - name: Tests without DATABASE_URL
         env:
           DATABASE_URL: ''
