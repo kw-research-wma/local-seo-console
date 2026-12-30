@@ -5,6 +5,7 @@ import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+from collections.abc import Mapping
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from xml.sax.saxutils import escape
 
@@ -271,8 +272,13 @@ def serpapi_search(params):
         response = requests.get(SERPAPI_URL, params=query, timeout=25)
         response.raise_for_status()
         payload = response.json()
+        if not isinstance(payload, Mapping):
+            raise RuntimeError(
+                f"SerpApi ha restituito un formato inatteso ({type(payload).__name__}); atteso un oggetto JSON."
+            )
         if payload.get("error"):
-            raise RuntimeError(payload["error"])
+            error = payload["error"]
+            raise RuntimeError(error if isinstance(error, str) else f"Errore SerpApi: {error}")
         return payload
     except (requests.RequestException, ValueError) as exc:
         raise RuntimeError(f"SerpApi non raggiungibile: {exc}") from exc
@@ -305,11 +311,19 @@ def demo_serp_data(params):
 
 
 def normalize_results(payload, zone=None):
+    if not isinstance(payload, Mapping):
+        raise RuntimeError(
+            f"Risposta SerpApi non valida ({type(payload).__name__}); atteso un oggetto JSON."
+        )
     rows = []
     local_results = payload.get("local_results") or payload.get("place_results") or []
     if isinstance(local_results, dict):
         local_results = list(local_results.values())
+    if not isinstance(local_results, list):
+        local_results = []
     organic_results = payload.get("organic_results") or []
+    if not isinstance(organic_results, list):
+        organic_results = []
 
     def safe_position(item, fallback):
         try:
@@ -318,7 +332,7 @@ def normalize_results(payload, zone=None):
         except (TypeError, ValueError):
             return fallback
 
-    for index, item in enumerate(local_results[:3], start=1):
+    for index, item in enumerate((item for item in local_results if isinstance(item, Mapping)) , start=1):
         rows.append({
             "position": safe_position(item, index),
             "title": item.get("title", "Senza titolo"),
@@ -330,7 +344,7 @@ def normalize_results(payload, zone=None):
             "reviews": item.get("reviews"),
             "zone": zone,
         })
-    for index, item in enumerate(organic_results[:10], start=1):
+    for index, item in enumerate((item for item in organic_results if isinstance(item, Mapping)), start=1):
         rows.append({
             "position": safe_position(item, index),
             "title": item.get("title", "Senza titolo"),
@@ -423,6 +437,8 @@ def api_health():
 @app.post("/api/search")
 def api_search():
     body = request.get_json(silent=True) or request.form
+    if not isinstance(body, Mapping):
+        return api_error("Il corpo della richiesta deve essere un oggetto JSON.")
     keyword = (body.get("keyword") or "").strip()
     location = (body.get("location") or "Cesena, Emilia-Romagna, Italy").strip()
     device = (body.get("device") or "desktop").lower()
@@ -442,6 +458,8 @@ def api_search():
 @app.post("/api/grid-search")
 def api_grid_search():
     body = request.get_json(silent=True) or request.form
+    if not isinstance(body, Mapping):
+        return api_error("Il corpo della richiesta deve essere un oggetto JSON.")
     keyword = (body.get("keyword") or "").strip()
     device = (body.get("device") or "desktop").lower()
     if not keyword:

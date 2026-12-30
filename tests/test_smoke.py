@@ -8,7 +8,7 @@ import os
 import unittest
 from unittest.mock import patch
 
-from app import app, get_db, init_db, is_postgres, normalize_results
+from app import app, get_db, init_db, is_postgres, normalize_results, serpapi_search
 
 
 class SmokeTest(unittest.TestCase):
@@ -45,6 +45,19 @@ class SmokeTest(unittest.TestCase):
         self.assertEqual(response.status_code, 502)
         self.assertEqual(response.mimetype, "application/json")
         self.assertIn("SerpApi", response.get_json()["error"])
+
+    def test_serp_list_payload_is_json_error(self):
+        with patch("app.serpapi_search", return_value=[{"title": "not an object payload"}]) :
+            response = self.client.post("/api/search", json={"keyword": "payload lista", "device": "desktop"})
+        self.assertEqual(response.status_code, 502)
+        self.assertEqual(response.mimetype, "application/json")
+        self.assertIn("Risposta SerpApi non valida", response.get_json()["error"])
+
+    def test_serp_list_request_body_is_json_400(self):
+        response = self.client.post("/api/search", json=["keyword", "desktop"])
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.mimetype, "application/json")
+        self.assertIn("oggetto JSON", response.get_json()["error"])
 
     def test_serp_database_error_is_json(self):
         with patch("app.save_search", side_effect=Exception("database write failed")):
@@ -103,6 +116,23 @@ class SmokeTest(unittest.TestCase):
             "organic_results": [{"title": "C", "position": None}, {"title": "D", "position": "7"}],
         })
         self.assertEqual([r["position"] for r in rows], [1, 2, 1, 7])
+
+    def test_normalize_skips_list_items_and_non_list_sections(self):
+        rows = normalize_results({
+            "local_results": [{"title": "valid"}, ["invalid item"]],
+            "organic_results": "invalid section",
+        })
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["title"], "valid")
+
+    def test_serpapi_rejects_top_level_list_response(self):
+        response = type("Response", (), {
+            "raise_for_status": lambda self: None,
+            "json": lambda self: [{"error": "list"}],
+        })()
+        with patch("app.SERPAPI_KEY", "test-key"), patch("app.requests.get", return_value=response):
+            with self.assertRaisesRegex(RuntimeError, "formato inatteso"):
+                serpapi_search({"q": "lista"})
 
 
 if __name__ == "__main__":
