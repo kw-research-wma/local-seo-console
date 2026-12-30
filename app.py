@@ -24,6 +24,7 @@ from reportlab.platypus import (
     Table,
     TableStyle,
 )
+from werkzeug.exceptions import HTTPException
 
 BASE_DIR = Path(__file__).resolve().parent
 # On serverless platforms (Vercel) only /tmp is writable, so never default to a
@@ -372,6 +373,35 @@ def api_error(message, status=400):
     return jsonify({"ok": False, "error": message}), status
 
 
+def api_exception_message(exc):
+    """Return a useful, credential-safe API error string for logs and JSON clients."""
+    if isinstance(exc, RuntimeError):
+        return str(exc)
+    return _mask_error(exc)
+
+
+@app.errorhandler(HTTPException)
+def handle_http_exception(exc):
+    """Never return an HTML error page from an API route."""
+    if request.path.startswith("/api/"):
+        return api_error(exc.description or "Richiesta non valida.", exc.code or 500)
+    return exc
+
+
+@app.errorhandler(Exception)
+def handle_unexpected_exception(exc):
+    """Convert unexpected API failures (including driver errors) to valid JSON."""
+    app.logger.exception("Errore non gestito su %s: %s", request.path, _mask_error(exc))
+    if request.path.startswith("/api/"):
+        return api_error(f"Errore interno del servizio: {api_exception_message(exc)}", 500)
+    return render_template(
+        "error.html",
+        message="Errore interno del servizio.",
+        detail=api_exception_message(exc),
+        db_target=db_target(),
+    ), 500
+
+
 @app.get("/")
 def index():
     return render_template("index.html", serpapi_configured=bool(SERPAPI_KEY), zones=GRID_ZONES)
@@ -405,8 +435,8 @@ def api_search():
         rows = normalize_results(payload)
         search_id = save_search(keyword, location, device, "standard", rows)
         return jsonify({"ok": True, "search_id": search_id, "demo": payload.get("_demo", False), "local_pack": [r for r in rows if r["result_type"] == "Local Pack"], "organic": [r for r in rows if r["result_type"] == "Organico"]})
-    except RuntimeError as exc:
-        return api_error(str(exc), 502)
+    except Exception as exc:
+        return api_error(api_exception_message(exc), 502 if isinstance(exc, RuntimeError) else 500)
 
 
 @app.post("/api/grid-search")
@@ -428,8 +458,8 @@ def api_grid_search():
             all_rows.extend(rows)
         search_id = save_search(keyword, "Grid Cesena", device, "grid", all_rows)
         return jsonify({"ok": True, "search_id": search_id, "zones": zones, "demo": any(z["demo"] for z in zones)})
-    except RuntimeError as exc:
-        return api_error(str(exc), 502)
+    except Exception as exc:
+        return api_error(api_exception_message(exc), 502 if isinstance(exc, RuntimeError) else 500)
 
 
 @app.get("/api/history")

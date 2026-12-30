@@ -6,6 +6,7 @@ No database file is ever created inside the repository.
 """
 import os
 import unittest
+from unittest.mock import patch
 
 from app import app, get_db, init_db, is_postgres, normalize_results
 
@@ -27,10 +28,37 @@ class SmokeTest(unittest.TestCase):
     def test_health(self):
         response = self.client.get("/api/health")
         self.assertEqual(response.status_code, 200)
-        self.assertTrue(response.get_json()["ok"])
+        body = response.get_json()
+        self.assertTrue(body["ok"])
+        self.assertIn(body["driver"], {"psycopg", "sqlite3"})
+        self.assertEqual(body["driver"], "psycopg" if is_postgres() else "sqlite3")
+
+    def test_serp_validation_error_is_json(self):
+        response = self.client.post("/api/search", json={"keyword": "", "device": "desktop"})
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.mimetype, "application/json")
+        self.assertIn("error", response.get_json())
+
+    def test_serp_runtime_error_is_json(self):
+        with patch("app.serpapi_search", side_effect=RuntimeError("SerpApi non raggiungibile")):
+            response = self.client.post("/api/search", json={"keyword": "errore api", "device": "desktop"})
+        self.assertEqual(response.status_code, 502)
+        self.assertEqual(response.mimetype, "application/json")
+        self.assertIn("SerpApi", response.get_json()["error"])
+
+    def test_serp_database_error_is_json(self):
+        with patch("app.save_search", side_effect=Exception("database write failed")):
+            response = self.client.post("/api/search", json={"keyword": "errore db", "device": "desktop"})
+        self.assertEqual(response.status_code, 500)
+        self.assertEqual(response.mimetype, "application/json")
+        self.assertIn("database write failed", response.get_json()["error"])
 
     def test_index(self):
-        self.assertEqual(self.client.get("/").status_code, 200)
+        response = self.client.get("/")
+        self.assertEqual(response.status_code, 200)
+        html = response.get_data(as_text=True)
+        self.assertIn('id="db-status"', html)
+        self.assertIn("loadDatabaseStatus", html)
 
     def test_search_with_xml_special_characters(self):
         response = self.client.post("/api/search", json={
