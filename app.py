@@ -1,5 +1,6 @@
 import io
 import os
+import re
 import sqlite3
 import threading
 import time
@@ -517,6 +518,59 @@ def api_history():
     return jsonify({"ok": True, "items": [dict(row) for row in searches]})
 
 
+def clean_pdf_text(value, fallback):
+    """Normalize stored titles/URLs before putting them into ReportLab paragraphs."""
+    text = re.sub(r"\*+", "", str(value or ""))
+    text = re.sub(r"\s+", " ", text).strip()
+    return text or fallback
+
+
+def format_pdf_url(value, max_length=180, line_length=58):
+    """Escape and wrap a URL at punctuation without emitting visible artifacts."""
+    text = clean_pdf_text(value, "—")[:max_length]
+    chunks = []
+    current = ""
+    for part in re.split(r"(?<=[/:?&=#._-])", text):
+        if current and len(current) + len(part) > line_length:
+            chunks.append(current)
+            current = ""
+        current += part
+    if current:
+        chunks.append(current)
+    return "<br/>".join(escape(chunk) for chunk in chunks)
+
+
+def draw_pdf_header(canvas, doc):
+    """Draw the branded header on every PDF page, including pages created by splits."""
+    canvas.saveState()
+    page_width, page_height = A4
+    left = 16 * mm
+    right = page_width - 16 * mm
+    logo_path = BASE_DIR / "static" / "images" / "logo.png"
+    if logo_path.exists():
+        canvas.drawImage(
+            str(logo_path), left, page_height - 22 * mm,
+            width=44 * mm, height=14.67 * mm,
+            preserveAspectRatio=True, mask="auto",
+        )
+    else:
+        canvas.setFont("Helvetica-Bold", 11)
+        canvas.setFillColor(colors.HexColor("#ec1660"))
+        canvas.drawString(left, page_height - 13 * mm, "WEB MEDIA AGENCY")
+        canvas.setFillColor(colors.black)
+    canvas.setFillColor(colors.HexColor("#102a43"))
+    canvas.setFont("Helvetica-Bold", 9)
+    canvas.drawRightString(right, page_height - 9 * mm, "Web Media Agency")
+    canvas.setFont("Helvetica", 8)
+    canvas.drawRightString(right, page_height - 13 * mm, "Via Acquario, 117")
+    canvas.drawRightString(right, page_height - 17 * mm, "47923 Rimini")
+    canvas.drawRightString(right, page_height - 21 * mm, "commerciale@webmediagency.it")
+    canvas.setStrokeColor(colors.HexColor("#cbd5e1"))
+    canvas.setLineWidth(0.7)
+    canvas.line(left, page_height - 25 * mm, right, page_height - 25 * mm)
+    canvas.restoreState()
+
+
 @app.get("/api/generate-pdf/<int:search_id>")
 def generate_pdf(search_id):
     with get_db() as conn:
@@ -526,22 +580,17 @@ def generate_pdf(search_id):
         return api_error("Ricerca non trovata.", 404)
 
     buffer = io.BytesIO()
-    doc = SimpleDocTemplate(buffer, pagesize=A4, rightMargin=16 * mm, leftMargin=16 * mm, topMargin=14 * mm, bottomMargin=14 * mm, title=f"Report SEO - {search['keyword']}")
+    doc = SimpleDocTemplate(
+        buffer, pagesize=A4, rightMargin=16 * mm, leftMargin=16 * mm,
+        topMargin=30 * mm, bottomMargin=14 * mm,
+        title=f"Report SEO - {search['keyword']}", pageCompression=0,
+    )
     styles = getSampleStyleSheet()
     styles.add(ParagraphStyle(name="Small", parent=styles["Normal"], fontSize=8.5, leading=11, textColor=colors.HexColor("#475569")))
     styles.add(ParagraphStyle(name="BodyBlue", parent=styles["Normal"], fontSize=9, leading=12, textColor=colors.HexColor("#0f172a")))
     styles.add(ParagraphStyle(name="RightSmall", parent=styles["Small"], alignment=TA_RIGHT, leading=12))
     story = []
 
-    logo_path = BASE_DIR / "static" / "images" / "logo.png"
-    if logo_path.exists():
-        logo = Image(str(logo_path), width=34 * mm, height=14 * mm, kind="proportional")
-    else:
-        logo = Paragraph("<b>NORD EST DIGITAL</b><br/><font color='#64748b'>LOCAL SEO CONSOLE</font>", styles["BodyBlue"])
-    agency = Paragraph("<b>Nord Est Digital</b><br/>Via Cervese 88, Cesena (FC)<br/>hello@nordest.digital · nordest.digital", styles["RightSmall"])
-    header = Table([[logo, agency]], colWidths=[78 * mm, 96 * mm])
-    header.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "MIDDLE"), ("LINEBELOW", (0, 0), (-1, -1), 1, colors.HexColor("#cbd5e1")), ("BOTTOMPADDING", (0, 0), (-1, -1), 9)]))
-    story.extend([header, Spacer(1, 8 * mm)])
     story.append(Paragraph("Report di monitoraggio Local SEO", styles["Title"]))
     story.append(Paragraph(f"Generato il {escape(str(search['created_at']))}", styles["Small"]))
     story.append(Spacer(1, 5 * mm))
@@ -554,13 +603,20 @@ def generate_pdf(search_id):
 
     data = [["Pos.", "Titolo / URL", "Tipo", "Zona / Griglia"]]
     for row in results:
-        url = row["url"] or "—"
-        title = f"<b>{escape(str(row['title'] or 'Senza titolo'))}</b><br/><font size='7' color='#64748b'>{escape(str(url[:85]))}</font>"
-        data.append([str(row["position"] or "—"), Paragraph(title, styles["Small"]), escape(str(row["result_type"])), escape(str(row["zone"] or "—"))])
-    table = Table(data, colWidths=[14 * mm, 91 * mm, 30 * mm, 39 * mm], repeatRows=1)
+        title_text = clean_pdf_text(row["title"], "Senza titolo")
+        url_text = clean_pdf_text(row["url"], "—")
+        url_html = format_pdf_url(url_text)
+        title = f"<b>{escape(title_text)}</b><br/><font size='7' color='#64748b'>{url_html}</font>"
+        zone = clean_pdf_text(row["zone"], "Standard")
+        result_type = clean_pdf_text(row["result_type"], "Risultato")
+        data.append([str(row["position"] or "—"), Paragraph(title, styles["Small"]), escape(result_type), escape(zone)])
+    table = Table(
+        data, colWidths=[14 * mm, 91 * mm, 30 * mm, 39 * mm],
+        repeatRows=1, splitByRow=1, splitInRow=0,
+    )
     table.setStyle(TableStyle([("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#0f766e")), ("TEXTCOLOR", (0, 0), (-1, 0), colors.white), ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"), ("FONTSIZE", (0, 0), (-1, 0), 8), ("GRID", (0, 0), (-1, -1), .35, colors.HexColor("#cbd5e1")), ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#f8fafc")]), ("VALIGN", (0, 0), (-1, -1), "TOP"), ("FONTSIZE", (0, 1), (-1, -1), 8), ("TOPPADDING", (0, 0), (-1, -1), 6), ("BOTTOMPADDING", (0, 0), (-1, -1), 6)]))
-    story.extend([Paragraph("Risultati di ranking", styles["Heading2"]), table])
-    doc.build(story)
+    story.append(KeepTogether([Paragraph("Risultati di ranking", styles["Heading2"]), table]))
+    doc.build(story, onFirstPage=draw_pdf_header, onLaterPages=draw_pdf_header)
     buffer.seek(0)
     filename = f"report-seo-{search_id}-{search['keyword'].replace(' ', '-')[:35]}.pdf"
     return send_file(buffer, as_attachment=True, download_name=filename, mimetype="application/pdf")

@@ -6,9 +6,10 @@ No database file is ever created inside the repository.
 """
 import os
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
-from app import app, get_db, init_db, is_postgres, normalize_results, serpapi_search
+from app import app, get_db, init_db, is_postgres, normalize_results, save_search, serpapi_search
 
 
 class SmokeTest(unittest.TestCase):
@@ -90,6 +91,33 @@ class SmokeTest(unittest.TestCase):
         self.assertEqual(pdf.mimetype, "application/pdf")
         self.assertTrue(pdf.data.startswith(b"%PDF"))
         self.assertGreater(len(pdf.data), 100)
+
+    def test_pdf_branding_repeats_and_long_rows_wrap(self):
+        long_url = "https://example.com/servizi/local-seo/cesena/" + "quartiere_" * 18
+        rows = [
+            {"position": i, "title": f"** Attività  {i} **", "url": long_url, "snippet": "", "result_type": "Organico", "address": "", "rating": None, "reviews": None, "zone": "Centro Storico" if i % 2 else None}
+            for i in range(1, 75)
+        ]
+        search_id = save_search("report multi pagina", "Cesena", "desktop", "standard", rows)
+        pdf = self.client.get(f"/api/generate-pdf/{search_id}")
+        self.assertEqual(pdf.status_code, 200)
+        self.assertEqual(pdf.mimetype, "application/pdf")
+        self.assertGreater(len(pdf.data), 1000)
+        self.assertGreaterEqual(pdf.data.count(b"/Type /Page\n"), 2)
+        self.assertGreaterEqual(pdf.data.count(b"commerciale@webmediagency.it"), 2)
+        self.assertGreaterEqual(pdf.data.count(b"Web Media Agency"), 2)
+        self.assertNotIn(b"NORD EST DIGITAL", pdf.data)
+        self.assertIn(b"Centro Storico", pdf.data)
+        self.assertIn(b"Standard", pdf.data)
+
+    def test_pdf_works_without_logo_asset(self):
+        rows = [{"position": 1, "title": "Titolo fallback", "url": "https://example.com", "snippet": "", "result_type": "Organico", "address": "", "rating": None, "reviews": None, "zone": None}]
+        search_id = save_search("report senza logo", "Cesena", "desktop", "standard", rows)
+        with patch("app.BASE_DIR", Path("/tmp/local-seo-logo-does-not-exist")):
+            pdf = self.client.get(f"/api/generate-pdf/{search_id}")
+        self.assertEqual(pdf.status_code, 200)
+        self.assertEqual(pdf.mimetype, "application/pdf")
+        self.assertIn(b"WEB MEDIA AGENCY", pdf.data)
 
     def test_local_map_variant_and_empty_local_pack_message(self):
         with patch("app.serpapi_search", return_value={
