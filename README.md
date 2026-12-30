@@ -39,7 +39,7 @@ Variabili di ambiente:
 
 ## Deploy su Vercel
 
-Il progetto include `vercel.json`: `app.py` viene servito con il builder `@vercel/python` e la variabile WSGI `app` è rilevata automaticamente (nessun handler manuale). Il timeout della funzione è impostato a 60 secondi (la scansione Grid esegue quattro chiamate SerpApi).
+Il progetto include `vercel.json` con la sola chiave `functions` (nessun `builds`): il runtime Python zero-config di Vercel rileva `app.py` e la variabile WSGI `app` (nessun handler manuale), mentre il timeout della funzione è impostato a 60 secondi per la scansione Grid (quattro chiamate SerpApi).
 
 Configurazione necessaria: impostare `DATABASE_URL` (e facoltativamente `SERPAPI_KEY`) nelle Environment Variables del progetto Vercel e fare redeploy.
 
