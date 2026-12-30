@@ -5,8 +5,11 @@ on:
   pull_request:
 
 jobs:
-  smoke-test:
+  sqlite:
+    name: SQLite fallback (/tmp)
     runs-on: ubuntu-latest
+    env:
+      DATABASE_PATH: ${{ runner.temp }}/local-seo-ci.db
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -16,20 +19,50 @@ jobs:
         run: python -m pip install -r requirements.txt
       - name: Compile
         run: python -m py_compile app.py
-      - name: Smoke test routes
-        run: |
-          python - <<'PY'
-          import os
-          import tempfile
-          os.environ['DATABASE_PATH'] = os.path.join(tempfile.gettempdir(), 'local-seo-ci.db')
-          from app import app
-          client = app.test_client()
-          assert client.get('/').status_code == 200
-          response = client.post('/api/search', json={'keyword': 'caffè & <test>', 'location': 'Cesena', 'device': 'desktop'})
-          assert response.status_code == 200 and response.json['ok']
-          search_id = response.json['search_id']
-          assert client.post('/api/grid-search', json={'keyword': 'dentista cesena', 'device': 'mobile'}).status_code == 200
-          assert client.get('/api/history').status_code == 200
-          assert client.get(f'/api/generate-pdf/{search_id}').status_code == 200
-          print('Smoke test OK')
-          PY
+      - name: Tests without DATABASE_URL
+        env:
+          DATABASE_URL: ''
+        run: python -m unittest discover -s tests -p 'test_smoke.py' -v
+
+  postgres:
+    name: PostgreSQL (DATABASE_URL)
+    runs-on: ubuntu-latest
+    env:
+      DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/seo_test?sslmode=disable&pgbouncer=true
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: seo_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d seo_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+      - name: Tests on PostgreSQL
+        run: python -m unittest discover -s tests -p 'test_smoke.py' -v
+
+  cold-start:
+    name: Cold start without database
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+      - name: Import must not crash when DB is unreachable
+        env:
+          DATABASE_URL: ''
+        run: python -m unittest discover -s tests -p 'test_cold_start.py' -v

@@ -1,9 +1,11 @@
 import io
 import os
 import sqlite3
+import threading
+import time
 from datetime import datetime, timezone
-from functools import wraps
 from pathlib import Path
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from xml.sax.saxutils import escape
 
 import requests
@@ -24,12 +26,26 @@ from reportlab.platypus import (
 )
 
 BASE_DIR = Path(__file__).resolve().parent
-DATABASE_PATH = Path(os.getenv("DATABASE_PATH", BASE_DIR / "database.db"))
+# On serverless platforms (Vercel) only /tmp is writable, so never default to a
+# path relative to the (read-only) project directory.
+DATABASE_PATH = Path(os.getenv("DATABASE_PATH") or "/tmp/database.db")
+# Supabase/Vercel integrations expose the connection string under several names.
+DATABASE_URL = (
+    os.getenv("DATABASE_URL")
+    or os.getenv("POSTGRES_URL")
+    or os.getenv("POSTGRES_PRISMA_URL")
+    or ""
+).strip()
+DB_RETRY_INTERVAL = float(os.getenv("DB_RETRY_INTERVAL", "10"))
+# libpq (psycopg) rejects unknown URL parameters such as "pgbouncer" from pooler URLs.
+_PG_ALLOWED_PARAMS = {
+    "sslmode", "connect_timeout", "application_name", "options",
+    "sslrootcert", "sslcert", "sslkey", "target_session_attrs",
+}
 SERPAPI_KEY = os.getenv("SERPAPI_KEY", "").strip()
 SERPAPI_URL = "https://serpapi.com/search.json"
 
 app = Flask(__name__)
-app.config["JSON_SORT_KEYS"] = False
 
 GRID_ZONES = [
     {"name": "Centro Storico", "lat": 44.1391, "lng": 12.2442},
@@ -39,43 +55,205 @@ GRID_ZONES = [
 ]
 
 
+def is_postgres():
+    """True when DATABASE_URL points to a PostgreSQL database (e.g. Supabase pooler)."""
+    return bool(DATABASE_URL)
+
+
+def _parse_pg_url():
+    """Normalize the PostgreSQL URL: postgres:// -> postgresql:// and libpq-only params."""
+    parts = urlsplit(DATABASE_URL)
+    scheme = "postgresql" if parts.scheme in {"postgres", "postgresql"} else parts.scheme
+    query = urlencode([
+        (key, value)
+        for key, value in parse_qsl(parts.query, keep_blank_values=True)
+        if key.lower() in _PG_ALLOWED_PARAMS
+    ])
+    path = parts.path if parts.path and parts.path != "/" else "/postgres"
+    return urlunsplit((scheme, parts.netloc, path, query, ""))
+
+
+def db_target():
+    """Human readable database target that never contains credentials."""
+    if is_postgres():
+        parts = urlsplit(_parse_pg_url())
+        return f"PostgreSQL {parts.hostname}:{parts.port or 5432}{parts.path}"
+    return f"SQLite {DATABASE_PATH}"
+
+
+def _mask_error(exc):
+    """Strip the database password from driver error messages before logging/showing them."""
+    text = str(exc)
+    if is_postgres():
+        password = urlsplit(_parse_pg_url()).password
+        if password:
+            text = text.replace(password, "***")
+    return text
+
+
+class DbConnection:
+    """Thin adapter exposing a single API over sqlite3 and psycopg (PostgreSQL).
+
+    Application SQL uses sqlite-style ``?`` placeholders, translated to ``%s``
+    for PostgreSQL, so the same queries run on both engines. Rows support
+    ``row["column"]`` on both drivers (sqlite3.Row and psycopg dict_row).
+    """
+
+    def __init__(self, raw, postgres):
+        self._raw = raw
+        self.is_postgres = postgres
+
+    @staticmethod
+    def _translate(sql):
+        return sql.replace("?", "%s")
+
+    def execute(self, sql, params=()):
+        if self.is_postgres:
+            return self._raw.cursor().execute(self._translate(sql), tuple(params))
+        return self._raw.execute(sql, tuple(params))
+
+    def executemany(self, sql, seq_of_params):
+        if self.is_postgres:
+            return self._raw.cursor().executemany(self._translate(sql), seq_of_params)
+        return self._raw.executemany(sql, seq_of_params)
+
+    def commit(self):
+        self._raw.commit()
+
+    def rollback(self):
+        try:
+            self._raw.rollback()
+        except Exception:  # the connection may already be broken
+            pass
+
+    def close(self):
+        try:
+            self._raw.close()
+        except Exception:
+            pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, traceback):
+        if exc_type is None:
+            self.commit()
+        else:
+            self.rollback()
+        self.close()
+        return False
+
+
 def get_db():
-    conn = sqlite3.connect(DATABASE_PATH)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON")
-    return conn
-
-
-def init_db():
-    DATABASE_PATH.parent.mkdir(parents=True, exist_ok=True)
-    with get_db() as conn:
-        conn.executescript(
-            """
-            CREATE TABLE IF NOT EXISTS searches (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                keyword TEXT NOT NULL,
-                location TEXT NOT NULL,
-                device TEXT NOT NULL,
-                search_type TEXT NOT NULL DEFAULT 'standard',
-                created_at TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS results (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                search_id INTEGER NOT NULL,
-                position INTEGER,
-                title TEXT,
-                url TEXT,
-                snippet TEXT,
-                result_type TEXT NOT NULL,
-                address TEXT,
-                rating REAL,
-                reviews INTEGER,
-                zone TEXT,
-                FOREIGN KEY(search_id) REFERENCES searches(id) ON DELETE CASCADE
-            );
-            CREATE INDEX IF NOT EXISTS idx_results_search_id ON results(search_id);
-            """
+    """Open PostgreSQL when DATABASE_URL is set, otherwise SQLite in a writable path."""
+    if is_postgres():
+        try:
+            import psycopg
+            from psycopg.rows import dict_row
+        except ImportError as exc:
+            raise RuntimeError("Driver psycopg mancante: aggiungi psycopg[binary] a requirements.txt") from exc
+        # prepare_threshold=None keeps the connection safe behind pgbouncer-style poolers.
+        raw = psycopg.connect(
+            _parse_pg_url(),
+            row_factory=dict_row,
+            connect_timeout=8,
+            prepare_threshold=None,
         )
+        return DbConnection(raw, postgres=True)
+    DATABASE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    raw = sqlite3.connect(DATABASE_PATH, timeout=10)
+    raw.row_factory = sqlite3.Row
+    raw.execute("PRAGMA foreign_keys = ON")
+    return DbConnection(raw, postgres=False)
+
+
+def schema_statements():
+    id_column = "SERIAL PRIMARY KEY" if is_postgres() else "INTEGER PRIMARY KEY AUTOINCREMENT"
+    return [
+        f"""
+        CREATE TABLE IF NOT EXISTS searches (
+            id {id_column},
+            keyword TEXT NOT NULL,
+            location TEXT NOT NULL,
+            device TEXT NOT NULL,
+            search_type TEXT NOT NULL DEFAULT 'standard',
+            created_at TEXT NOT NULL
+        )
+        """,
+        f"""
+        CREATE TABLE IF NOT EXISTS results (
+            id {id_column},
+            search_id INTEGER NOT NULL REFERENCES searches(id) ON DELETE CASCADE,
+            position INTEGER,
+            title TEXT,
+            url TEXT,
+            snippet TEXT,
+            result_type TEXT NOT NULL,
+            address TEXT,
+            rating REAL,
+            reviews INTEGER,
+            zone TEXT
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS idx_results_search_id ON results(search_id)",
+    ]
+
+
+_db_lock = threading.Lock()
+_db_ready = False
+_db_last_attempt = 0.0
+_db_last_error = None
+
+
+def init_db(force=False):
+    """Create tables if missing. Never raises: a cold-start DB outage is logged and retried later."""
+    global _db_ready, _db_last_attempt, _db_last_error
+    with _db_lock:
+        if _db_ready and not force:
+            return True
+        _db_last_attempt = time.monotonic()
+        try:
+            with get_db() as conn:
+                for statement in schema_statements():
+                    conn.execute(statement)
+        except Exception as exc:  # keep the Flask import alive even if the DB is down
+            _db_ready = False
+            _db_last_error = _mask_error(exc)
+            app.logger.error(
+                "Database non raggiungibile (%s): %s. Nuovo tentativo alla prossima richiesta.",
+                db_target(), _db_last_error,
+            )
+            return False
+        _db_ready = True
+        _db_last_error = None
+        app.logger.info("Database pronto: %s", db_target())
+        return True
+
+
+def ensure_db_ready():
+    """Retry initialization on demand, throttled by DB_RETRY_INTERVAL seconds."""
+    if _db_ready:
+        return True
+    if time.monotonic() - _db_last_attempt < DB_RETRY_INTERVAL:
+        return False
+    return init_db()
+
+
+@app.before_request
+def _ensure_database():
+    """Retry the DB connection on incoming requests and fail gracefully with HTTP 503."""
+    if _db_ready or ensure_db_ready():
+        return None
+    message = f"Database temporaneamente non disponibile ({db_target()})."
+    detail = _db_last_error or "errore sconosciuto"
+    if request.path.startswith("/api/"):
+        return jsonify({"ok": False, "error": message, "detail": detail, "db_ready": False}), 503
+    return render_template(
+        "error.html",
+        message=message,
+        detail=detail,
+        db_target=db_target(),
+    ), 503
 
 
 def now_iso():
@@ -167,12 +345,17 @@ def normalize_results(payload, zone=None):
 
 
 def save_search(keyword, location, device, search_type, result_rows):
+    insert_sql = (
+        "INSERT INTO searches (keyword, location, device, search_type, created_at) "
+        "VALUES (?, ?, ?, ?, ?)"
+    )
+    params = (keyword, location, device, search_type, now_iso())
     with get_db() as conn:
-        cur = conn.execute(
-            "INSERT INTO searches (keyword, location, device, search_type, created_at) VALUES (?, ?, ?, ?, ?)",
-            (keyword, location, device, search_type, now_iso()),
-        )
-        search_id = cur.lastrowid
+        if is_postgres():
+            # psycopg's cursor.lastrowid is not portable: ask PostgreSQL explicitly.
+            search_id = conn.execute(insert_sql + " RETURNING id", params).fetchone()["id"]
+        else:
+            search_id = conn.execute(insert_sql, params).lastrowid
         conn.executemany(
             """INSERT INTO results
             (search_id, position, title, url, snippet, result_type, address, rating, reviews, zone)
@@ -192,6 +375,19 @@ def api_error(message, status=400):
 @app.get("/")
 def index():
     return render_template("index.html", serpapi_configured=bool(SERPAPI_KEY), zones=GRID_ZONES)
+
+
+@app.get("/api/health")
+def api_health():
+    """Diagnostics for Vercel/serverless cold starts: which DB is used and whether it is reachable."""
+    ready = _db_ready or ensure_db_ready()
+    return jsonify({
+        "ok": ready,
+        "database": db_target(),
+        "driver": "psycopg" if is_postgres() else "sqlite3",
+        "serpapi_configured": bool(SERPAPI_KEY),
+        "error": None if ready else _db_last_error,
+    }), (200 if ready else 503)
 
 
 @app.post("/api/search")

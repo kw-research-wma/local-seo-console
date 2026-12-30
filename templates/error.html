@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="it">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Database non disponibile · Local SEO Console</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+</head>
+<body class="min-h-screen bg-slate-50 text-slate-800 flex items-center justify-center p-6">
+  <main class="max-w-xl w-full bg-white rounded-2xl shadow-lg p-8 border border-slate-100">
+    <p class="text-xs font-bold uppercase tracking-widest text-amber-600">Servizio temporaneamente non disponibile · HTTP 503</p>
+    <h1 class="text-2xl font-bold mt-3">Impossibile raggiungere il database</h1>
+    <p class="text-slate-600 mt-3">{{ message }}</p>
+    <dl class="mt-5 text-sm bg-slate-50 rounded-xl p-4 space-y-2">
+      <div class="flex gap-2"><dt class="font-semibold shrink-0">Destinazione:</dt><dd class="font-mono break-all">{{ db_target }}</dd></div>
+      <div><dt class="font-semibold">Dettaglio:</dt><dd class="font-mono text-xs break-all text-red-700 mt-1">{{ detail }}</dd></div>
+    </dl>
+    <p class="text-sm text-slate-500 mt-5">L’applicazione ritenterà automaticamente la connessione alla prossima richiesta. Se il problema persiste, verifica che <code class="font-mono">DATABASE_URL</code> (o <code class="font-mono">POSTGRES_URL</code>) sia configurata correttamente.</p>
+    <a href="/" class="inline-block mt-6 px-4 py-2 rounded-xl bg-teal-700 text-white text-sm font-bold">Riprova</a>
+  </main>
+</body>
+</html>
