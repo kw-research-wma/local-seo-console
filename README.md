@@ -45,6 +45,14 @@ Configurazione necessaria: impostare `DATABASE_URL` (e facoltativamente `SERPAPI
 
 Diagnostica: `GET /api/health` restituisce `200` con `{"ok": true, "database": "...", "driver": "psycopg" | "sqlite3"}` oppure `503` con il dettaglio dell'errore.
 
+Check produzione (richiede l'URL reale del progetto `.vercel.app`; il dominio custom è incluso per default):
+
+```bash
+python scripts/check-health.py --vercel-url https://<progetto-reale>.vercel.app
+```
+
+Lo script richiede per ogni endpoint `HTTP 200`, `ok: true` e `driver: psycopg`. Se l'alias `.vercel.app` non è noto o restituisce `DEPLOYMENT_NOT_FOUND`, va sostituito con l'alias mostrato in Vercel; `https://kwresearch.webmediagency.it/api/health` resta il controllo canonico del dominio custom.
+
 ## Struttura
 
 - `app.py`: backend Flask, adapter database SQLite/PostgreSQL, API, normalizzazione SerpApi e PDF ReportLab in memoria.

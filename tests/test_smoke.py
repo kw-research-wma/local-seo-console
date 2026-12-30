@@ -89,6 +89,56 @@ class SmokeTest(unittest.TestCase):
         self.assertEqual(pdf.status_code, 200)
         self.assertEqual(pdf.mimetype, "application/pdf")
         self.assertTrue(pdf.data.startswith(b"%PDF"))
+        self.assertGreater(len(pdf.data), 100)
+
+    def test_local_map_variant_and_empty_local_pack_message(self):
+        with patch("app.serpapi_search", return_value={
+            "local_map": {"results": [{"title": "Attività da local_map", "position": 1}]},
+            "organic_results": [],
+        }):
+            response = self.client.post("/api/search", json={"keyword": "local map", "device": "desktop"})
+        self.assertEqual(response.status_code, 200)
+        body = response.get_json()
+        self.assertEqual(body["local_pack"][0]["title"], "Attività da local_map")
+        self.assertIsNone(body["local_pack_message"])
+
+        with patch("app.serpapi_search", return_value={"local_results": [], "organic_results": []}):
+            response = self.client.post("/api/search", json={"keyword": "local pack vuoto", "device": "desktop"})
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("Nessun risultato", response.get_json()["local_pack_message"])
+
+    def test_grid_keeps_partial_results_when_one_zone_is_anomalous(self):
+        valid = {"local_results": [{"title": "Risultato zona"}], "organic_results": []}
+        responses = [valid, [{"not": "an object"}], valid, valid]
+        with patch("app.serpapi_search", side_effect=responses):
+            response = self.client.post("/api/grid-search", json={"keyword": "grid parziale", "device": "desktop"})
+        self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
+        body = response.get_json()
+        self.assertTrue(body["ok"])
+        self.assertEqual(len(body["zones"]), 4)
+        self.assertIsNone(body["zones"][0]["error"])
+        self.assertIn("Risposta SerpApi non valida", body["zones"][1]["error"])
+        self.assertEqual(len(body["zones"][1]["results"]), 0)
+
+    def test_history_reopens_record_and_db_errors_are_json(self):
+        response = self.client.post("/api/search", json={"keyword": "reload storico", "device": "desktop"})
+        search_id = response.get_json()["search_id"]
+        with get_db() as conn:
+            row = conn.execute("SELECT id, keyword FROM searches WHERE id = ?", (search_id,)).fetchone()
+        self.assertEqual(dict(row)["keyword"], "reload storico")
+        history = self.client.get("/api/history")
+        self.assertTrue(any(item["id"] == search_id for item in history.get_json()["items"]))
+        with patch("app.get_db", side_effect=Exception("history database unavailable")):
+            failed = self.client.get("/api/history")
+        self.assertEqual(failed.status_code, 500)
+        self.assertEqual(failed.mimetype, "application/json")
+        self.assertIn("history database unavailable", failed.get_json()["error"])
+
+    def test_vercel_grid_timeout_is_sixty_seconds(self):
+        import json
+        with open("vercel.json", encoding="utf-8") as handle:
+            config = json.load(handle)
+        self.assertEqual(config["functions"]["app.py"]["maxDuration"], 60)
 
     def test_grid_search_four_zones(self):
         response = self.client.post("/api/grid-search", json={"keyword": "dentista <cesena>", "device": "mobile"})

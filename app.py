@@ -316,7 +316,7 @@ def normalize_results(payload, zone=None):
             f"Risposta SerpApi non valida ({type(payload).__name__}); atteso un oggetto JSON."
         )
     rows = []
-    local_results = payload.get("local_results") or payload.get("place_results") or []
+    local_results = extract_local_results(payload)
     if isinstance(local_results, dict):
         local_results = list(local_results.values())
     if not isinstance(local_results, list):
@@ -357,6 +357,27 @@ def normalize_results(payload, zone=None):
             "zone": zone,
         })
     return rows
+
+
+def extract_local_results(payload):
+    """Extract Local Pack entries across SerpApi response variants without list.get()."""
+    if not isinstance(payload, Mapping):
+        return []
+    for key in ("local_results", "place_results", "local_pack", "maps_results", "local_map"):
+        candidate = payload.get(key)
+        if not candidate:
+            continue
+        if isinstance(candidate, Mapping):
+            nested = candidate.get("results") or candidate.get("places") or candidate.get("local_results")
+            if nested is not None:
+                candidate = nested
+        if isinstance(candidate, list):
+            return candidate
+    return []
+
+
+def local_pack_message(results):
+    return None if results else "Nessun risultato nel Local Pack per questa posizione."
 
 
 def save_search(keyword, location, device, search_type, result_rows):
@@ -450,7 +471,8 @@ def api_search():
         payload = serpapi_search({"q": keyword, "location": location, "device": device})
         rows = normalize_results(payload)
         search_id = save_search(keyword, location, device, "standard", rows)
-        return jsonify({"ok": True, "search_id": search_id, "demo": payload.get("_demo", False), "local_pack": [r for r in rows if r["result_type"] == "Local Pack"], "organic": [r for r in rows if r["result_type"] == "Organico"]})
+        local_pack = [r for r in rows if r["result_type"] == "Local Pack"]
+        return jsonify({"ok": True, "search_id": search_id, "demo": payload.get("_demo", False), "local_pack": local_pack, "local_pack_message": local_pack_message(local_pack), "organic": [r for r in rows if r["result_type"] == "Organico"]})
     except Exception as exc:
         return api_error(api_exception_message(exc), 502 if isinstance(exc, RuntimeError) else 500)
 
@@ -469,10 +491,16 @@ def api_grid_search():
     all_rows, zones = [], []
     try:
         for zone in GRID_ZONES:
-            payload = serpapi_search({"q": keyword, "location": "Cesena, Emilia-Romagna, Italy", "ll": f"@{zone['lat']},{zone['lng']},14z", "device": device})
-            rows = normalize_results(payload, zone["name"])
-            local = [r for r in rows if r["result_type"] == "Local Pack"]
-            zones.append({"name": zone["name"], "lat": zone["lat"], "lng": zone["lng"], "results": local, "demo": payload.get("_demo", False)})
+            rows = []
+            try:
+                payload = serpapi_search({"q": keyword, "location": "Cesena, Emilia-Romagna, Italy", "ll": f"@{zone['lat']},{zone['lng']},14z", "device": device})
+                rows = normalize_results(payload, zone["name"])
+                local = [r for r in rows if r["result_type"] == "Local Pack"]
+                zones.append({"name": zone["name"], "lat": zone["lat"], "lng": zone["lng"], "results": local, "demo": payload.get("_demo", False), "error": None, "message": local_pack_message(local)})
+            except Exception as exc:
+                app.logger.warning("Grid: zona %s non disponibile: %s", zone["name"], api_exception_message(exc))
+                local = []
+                zones.append({"name": zone["name"], "lat": zone["lat"], "lng": zone["lng"], "results": [], "demo": False, "error": api_exception_message(exc), "message": "Zona non disponibile: riprova o verifica SerpApi."})
             all_rows.extend(rows)
         search_id = save_search(keyword, "Grid Cesena", device, "grid", all_rows)
         return jsonify({"ok": True, "search_id": search_id, "zones": zones, "demo": any(z["demo"] for z in zones)})
